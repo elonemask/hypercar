@@ -99,14 +99,24 @@ fn field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 // HCP3 advertises extended hexadecimal display identifiers. Keep the entire
-// wire value, including both extensions, for routing and SETUP.
+// wire value, including both extensions, for routing and SETUP. Some HCP3
+// firmware renders the leading and trailing byte groups without zero padding,
+// so a nominal 58/60-char identifier can arrive shorter (e.g. 57 chars when
+// leading zeros are dropped). Accept those shortened variants by structure
+// rather than fixed length, and never rewrite the wire value used for routing.
 pub(crate) fn validate_screen_uuid(id: &str) -> Result<(), &'static str> {
     if let Ok(uuid) = uuid::Uuid::parse_str(id) {
         return if uuid.is_nil() { Err("uuid_nil") } else { Ok(()) };
     }
-    if !matches!(id.len(), 58 | 60) || !id.bytes().enumerate().all(|(i,b)| {
-        if matches!(i, 16 | 25 | 30 | 35) { b == b'-' } else { b.is_ascii_hexdigit() }
-    }) { return Err("uuid_invalid"); }
+    let groups: Vec<&str> = id.split('-').collect();
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    if groups.len() != 5
+        || !hex(groups[0]) || groups[0].len() > 16
+        || groups[1].len() != 8 || !hex(groups[1])
+        || groups[2].len() != 4 || !hex(groups[2])
+        || groups[3].len() != 4 || !hex(groups[3])
+        || !hex(groups[4]) || groups[4].len() > 24
+    { return Err("uuid_invalid"); }
     if id.bytes().all(|b| matches!(b, b'0' | b'-')) { return Err("uuid_nil"); }
     Ok(())
 }
@@ -459,5 +469,28 @@ mod tests {
             ("widthPixels", Value::int(w)), ("heightPixels", Value::int(10)), ("focusHeading", Value::int(8))]);
         assert!(focus(&rect(20), (100, 50)).is_some());
         assert!(focus(&rect(i64::MAX), (100, 50)).is_none());
+    }
+
+    #[test]
+    fn screen_uuid_accepts_hcp3_extended_and_zero_stripped_variants() {
+        // Standard UUIDs and the nil UUID keep their existing behavior.
+        assert!(validate_screen_uuid("b7e6c5a0-1111-4000-8000-000000000001").is_ok());
+        assert_eq!(validate_screen_uuid("00000000-0000-0000-0000-000000000000"), Err("uuid_nil"));
+        // Well-formed HCP3 extended identifiers (16-8-4-4-24 and 16-8-4-4-22).
+        assert!(validate_screen_uuid("4ffc1c54340a3efe-14d932b0-4d4c-8248-2366d41a46d23b216c5cde22").is_ok());
+        assert!(validate_screen_uuid("4aa7e92628965250-70fe0329-49e0-8cb3-290f27ce19f19d7171f1be9e").is_ok());
+        assert!(validate_screen_uuid("4ffc1c54340a3efe-14d932b0-4d4c-8248-2366d41a46d23b216c5cde").is_ok());
+        // HCP3 firmware that drops leading zeros: the instrument UUID observed
+        // on Audi_MMI_2842 arrives as 14-8-4-4-23 (57 chars) and must be accepted.
+        assert!(validate_screen_uuid("4367221f9305a4-1a5d8582-4e5e-a265-4f8432c30b3336d531dde2a").is_ok());
+        // All-zero extended identifiers are still nil.
+        assert_eq!(validate_screen_uuid("0000000000000000-00000000-0000-0000-000000000000000000000000"), Err("uuid_nil"));
+        // Structurally invalid identifiers stay rejected.
+        for bad in ["instrument", "", "4ffc1c54340a3efe-14d932b0-4d4c-8248",
+            "4ffc1c54340a3efg-14d932b0-4d4c-8248-2366d41a46d23b216c5cde22",
+            "4ffc1c54340a3efe-14d932b-4d4c-8248-2366d41a46d23b216c5cde22",
+            "4ffc1c54340a3efe-14d932b0-4d4c-8248-2366d41a46d23b216c5cde22-extra"] {
+            assert_eq!(validate_screen_uuid(bad), Err("uuid_invalid"), "{bad}");
+        }
     }
 }
