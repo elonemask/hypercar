@@ -1522,7 +1522,7 @@ impl Commands {
         let mhi2q = if self_drawn && enabled && session.params.head_unit_profile == "generic" && confirmed_displays > 0 {
             mhi2q_fps()
         } else { 0 };
-        let displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d| {
+        let mut displays: Vec<_> = session.control.cluster_display.get().into_iter().flatten().filter(|d| {
             if !enabled || !ids.iter().any(|id| same_uuid(id, &d.uuid)) { return false; }
             matched_displays += 1;
             available(d)
@@ -1540,6 +1540,24 @@ impl Commands {
             }
             d
         }).collect();
+        // HCP3 (Audi) declares a single instrument display but advertises no suggest URLs
+        // (field absent, or present as an empty list: the head unit sends `[]`) and selects
+        // no initial content. Like the authenticated BMW IC firmware fallback, proactively
+        // suggest the standard CarPlay instrument map so the cluster can stream. Other
+        // profiles keep waiting for an advertised URL, and any non-empty list is respected.
+        let no_suggestions = match info.get("altScreenSuggestUIURLs") {
+            None => true,
+            Some(value) => value.as_array().is_some_and(Vec::is_empty),
+        };
+        if session.params.head_unit_profile == "audi_hcp3"
+            && ids.len() == 1 && displays.len() == 1 && !displays[0].bmw_instrument
+            && displays[0].initial_map.is_none() && !displays[0].initial_other_content
+            && displays[0].suggest_urls.is_empty() && no_suggestions
+        {
+            displays[0].suggest_urls.extend([INSTRUMENT_ROOT.to_owned(), MAP_URL.to_owned()]);
+            crate::emit_log(&format!("HCP3-CLUSTER: RTSP#{} default map suggestion injected (receiver advertised no suggest URLs)",
+                session.control.trace_id()));
+        }
         let initial_display = (ids.len() == 1 && displays.len() == 1).then(|| &displays[0]);
         let initial_map = initial_display.and_then(|d| d.initial_map);
         let suggestion_url = displays.iter().any(|display| !display.suggest_urls.is_empty());
@@ -5078,6 +5096,45 @@ mod tests {
             let body = bplist::parse(&setup.body).unwrap();
             assert_eq!(setup_stream::select(&body, 111, false).unwrap().get("uuid").and_then(Value::as_str), Some(uuid));
             reply(&mut f.car, &setup, 503, &[]).await;
+            drop(commands);
+            timeout(Duration::from_secs(2), workers.pop().unwrap()).await.unwrap().unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn hcp3_instrument_without_advertised_urls_gets_default_map_suggestion() {
+        use crate::screen_resource::tests::{read, reply};
+        use tokio::time::timeout;
+        // HCP3 declares a single instrument display but advertises no suggest URLs and
+        // selects no initial content. The head unit may omit altScreenSuggestUIURLs or
+        // send an empty list; either way the phone must proactively suggest the standard
+        // CarPlay instrument map. Other profiles keep waiting for an advertised URL.
+        for (profile, advertise_empty, expects_suggestion) in [
+            ("audi_hcp3", false, true), ("audi_hcp3", true, true),
+            ("generic", false, false), ("generic", true, false),
+        ] {
+            let (mut f, mut info, _main, _peer) =
+                fixture_with_live_main_display(false, AUX, Offer::AwaitingDisplays).await;
+            if advertise_empty {
+                let Value::Dict(fields) = &mut info else { unreachable!() };
+                fields.push((Value::str("altScreenSuggestUIURLs"), Value::array(vec![])));
+            }
+            let session = Arc::get_mut(&mut f.session).unwrap();
+            session.params.head_unit_profile = profile.into();
+            session.params.pipeline.lock().control_ready = true;
+            let mut workers = Vec::new();
+            let commands = Commands::with_source(&info, &accepted_alt_screen(), f.session.clone(), &mut workers,
+                |_| true, |_, _, _| Some(FixtureMap), ready_map);
+            if expects_suggestion {
+                let hint = timeout(Duration::from_secs(2), read(&mut f.car)).await.unwrap();
+                let body = bplist::parse(&hint.body).unwrap();
+                assert_eq!(body.get("type").and_then(Value::as_str), Some("suggestUI"));
+                assert_eq!(body.get("params").and_then(|params| params.get("urls")),
+                    Some(&Value::array(vec![Value::str(INSTRUMENT_ROOT), Value::str(MAP_URL)])));
+                reply(&mut f.car, &hint, 200, &[]).await;
+            } else {
+                assert!(timeout(Duration::from_millis(200), f.car.read_u8()).await.is_err());
+            }
             drop(commands);
             timeout(Duration::from_secs(2), workers.pop().unwrap()).await.unwrap().unwrap();
         }
